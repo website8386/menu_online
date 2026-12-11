@@ -398,7 +398,7 @@
     let currentOrderId = "";
     // v8.16 CHỐNG TREO: menu + trạng thái đơn dùng chung fetch timeout 8s,
     // fetch đang chạy thì tick sau bỏ qua, lỗi liên tiếp thì lùi dần tới 30s.
-    let menuBusy = false, menuFail = 0, menuNextAt = 0, menuTick = 0, statusBusy = false;
+    let menuBusy = false, menuFail = 0, menuNextAt = 0, menuTick = 0, statusBusy = false, statusTimeout = null;
     async function fetchJsonTimeoutIx(url, opts, ms) {
         const c = new AbortController();
         const t = setTimeout(() => c.abort(), ms || 8000);
@@ -584,7 +584,7 @@
     function cancelConfigurator() { returnFromConfigurator(); }
     function closeModal(id) {
         if (id === 'variantModal') { returnFromConfigurator(); return; }
-        if (id === 'statusModal' && pollingInterval) { clearInterval(pollingInterval); pollingInterval = null; }
+        if (id === 'statusModal') { if (pollingInterval) { clearInterval(pollingInterval); pollingInterval = null; } if (statusTimeout) { clearTimeout(statusTimeout); statusTimeout = null; } }
         hideModal(id);
         syncModalUI();
     }
@@ -992,24 +992,40 @@
             document.getElementById('qrContainer').style.display = 'none'; document.getElementById('cashWaiting').style.display = 'block';
             document.getElementById('cashWaiting').innerHTML = `<div style="font-size: 50px; margin-bottom: 15px;">⏳</div><p style="color: var(--text-muted); font-size: 15px;">Vui lòng gửi tiền mặt cho nhân viên.<br>Hệ thống sẽ tự động chuyển bước khi nhận tiền.</p>`;
         }
-        if(pollingInterval) clearInterval(pollingInterval); pollingInterval = setInterval(() => pollStatus(orderId), 3000);
-        setTimeout(() => { if (pollingInterval) { clearInterval(pollingInterval); pollingInterval = null; document.getElementById('btnWaitingStatus').innerText = 'Hết thời gian chờ - nhờ thu ngân kiểm tra tab Biến động MB'; } }, 300000);
+        if (pollingInterval) clearInterval(pollingInterval);
+        if (statusTimeout) clearTimeout(statusTimeout);
+        pollingInterval = setInterval(() => pollStatus(orderId), 3000);
+        pollStatus(orderId);
+        statusTimeout = setTimeout(() => {
+            if (currentOrderId === orderId && pollingInterval) {
+                clearInterval(pollingInterval); pollingInterval = null; statusTimeout = null;
+                document.getElementById('btnWaitingStatus').innerText = 'Hết thời gian chờ - nhờ thu ngân kiểm tra tab Biến động MB';
+            }
+        }, 300000);
     }
 
     async function pollStatus(orderId) {
-        if (!pollingInterval || statusBusy) return;
+        if (!pollingInterval || statusBusy || orderId !== currentOrderId) return;
         statusBusy = true;
         try {
-            const json = await fetchJsonTimeoutIx(`${API_URL}?action=check_status&order_id=${orderId}`);
-            statusBusy = false;
-            if(json.status === "success" && json.payment_status === "Đã thanh toán") {
-                clearInterval(pollingInterval); pollingInterval = null; document.getElementById('btnWaitingStatus').style.display = 'none';
+            const json = await fetchJsonTimeoutIx(`${API_URL}?action=check_status&order_id=${encodeURIComponent(orderId)}&_=${Date.now()}`);
+            const paymentStatus = String(json.payment_status || '').trim();
+            if (json.status === "success" && ["Đã thanh toán", "Hoàn một phần", "Đã hoàn tiền"].includes(paymentStatus)) {
+                clearInterval(pollingInterval); pollingInterval = null;
+                if (statusTimeout) { clearTimeout(statusTimeout); statusTimeout = null; }
+                document.getElementById('btnWaitingStatus').style.display = 'none';
+                document.getElementById('qrContainer').style.display = 'none';
                 if (currentPayment === "Tiền mặt") {
                     document.getElementById('statusTitle').innerText = "Xác nhận tiền thối"; document.getElementById('statusTitle').style.color = "#f59e0b";
+                    document.getElementById('cashWaiting').style.display = 'block';
                     document.getElementById('cashWaiting').innerHTML = `<div style='font-size:60px; margin:20px 0;'>💵</div><p style="color:var(--text-muted);">Thu ngân đã xác nhận nhận tiền.</p><p style="font-weight:bold; color:var(--primary); font-size: 18px;">Bạn đã nhận đủ tiền thối chưa?</p><button class="btn btn-primary" style="margin-top:20px; padding:15px; width:100%; font-size:16px;" onclick="finishOrderSuccess()">Tôi đã nhận đủ</button>`;
                 } else finishOrderSuccess();
             }
-        } catch(e) {}
+        } catch(e) {
+            // Loi mang/timeout chi bo qua luot nay, luot sau van kiem tra tiep
+        } finally {
+            statusBusy = false;
+        }
     }
 
     function finishOrderSuccess() {
@@ -1050,7 +1066,11 @@
         } catch(e) { menuBusy = false; menuFail++; menuNextAt = Date.now() + Math.min(30000, 3000 * Math.pow(2, Math.min(menuFail, 3))); }
         scheduleMenuRefresh();
     }
-    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') refreshMenuOnce(); });
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState !== 'visible') return;
+        refreshMenuOnce();
+        if (pollingInterval && currentOrderId) pollStatus(currentOrderId);
+    });
     scheduleMenuRefresh();
 
     fetchMenu();
